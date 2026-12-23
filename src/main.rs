@@ -1,12 +1,60 @@
+use gtk4::gdk::{Display, Key};
+use gtk4::glib::Propagation;
 use gtk4::prelude::*;
-use gtk4::{Application, ApplicationWindow, Box as GtkBox, Orientation, Scale, Button, Label, CssProvider};
-use gtk4::gdk::Display;
-use gtk4_layer_shell::{LayerShell, Layer, Edge};
-use std::process::exit;
+use gtk4::{
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, EventControllerKey,
+    EventControllerMotion, GestureClick, Label, Orientation, Overlay, PropagationPhase,
+};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::process::{Command, exit};
+
+const CSS: &str = "
+    window { background: transparent; }
+    .backdrop { background-color: rgba(0, 0, 0, 0.35); }
+
+    .dialog {
+        background: #c0c0c0;
+        padding: 4px;
+        border: 2px solid;
+        border-color: #dfdfdf #000000 #000000 #dfdfdf;
+        box-shadow: inset 1px 1px #ffffff, inset -1px -1px #808080,
+                    0 12px 40px rgba(0, 0, 0, 0.45);
+        font-family: 'Terminus', 'DejaVu Sans Mono', monospace;
+        color: #000000;
+    }
+
+    .titlebar { background: #000080; padding: 5px 6px 5px 20px; }
+    .title { color: #ffffff; font-size: 17px; font-weight: bold; }
+    .message { font-size: 16px; }
+    .buttons { padding: 0 20px 30px 20px; }
+
+    button.action, button.x {
+        all: unset;
+        background: #c0c0c0;
+        color: #000000;
+        border: 2px solid;
+        border-color: #ffffff #000000 #000000 #ffffff;
+        box-shadow: inset -1px -1px #808080, inset 1px 1px #dfdfdf;
+    }
+    button.action { min-width: 90px; padding: 8px 6px; font-size: 16px; }
+    button.x { min-width: 24px; min-height: 22px; font-weight: bold; }
+
+    button.action:focus {
+        outline: 1px dashed #000000;
+        outline-offset: -6px;
+        font-weight: bold;
+        box-shadow: 0 0 0 1px #000000, inset -1px -1px #808080, inset 1px 1px #dfdfdf;
+    }
+
+    button.action:active, button.x:active {
+        border-color: #000000 #ffffff #ffffff #000000;
+        box-shadow: inset 1px 1px #808080;
+    }
+";
 
 fn main() {
     let app = Application::builder()
-        .application_id("ekah.scu.powercynide")
+        .application_id("org.scu.powercynide")
         .build();
 
     app.connect_activate(build_ui);
@@ -14,250 +62,151 @@ fn main() {
 }
 
 fn build_ui(app: &Application) {
-    // Window setup
+    // One fullscreen layer surface: dimmed backdrop + dialog on top
     let window = ApplicationWindow::new(app);
     window.init_layer_shell();
     window.set_layer(Layer::Overlay);
-    window.auto_exclusive_zone_enable();
-    window.fullscreen();
-    window.set_decorated(false);
     window.set_namespace(Some("powerCynage"));
-
-    for (edge, anchor) in [
-        (Edge::Left, true),
-        (Edge::Right, true),
-        (Edge::Top, true),
-        (Edge::Bottom, true),
-    ] {
-        window.set_anchor(edge, anchor);
+    // Needed so the layer surface receives Esc / arrows / Enter
+    window.set_keyboard_mode(KeyboardMode::Exclusive);
+    // -1 = cover panels/bars too
+    window.set_exclusive_zone(-1);
+    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+        window.set_anchor(edge, true);
     }
 
     let css = CssProvider::new();
-    css.load_from_data(
-        "
-        window {
-            background-color: rgba(20, 20, 20, 0.14);
-        }
-        scale {
-            all:unset;
-            min-height: 52px;
-            padding: 10px;
-            background: rgba(0, 0, 0, 0.51);
-            border-radius: 60px;
-        }
-
-        scale trough {
-            border-radius: 50px;
-            background: linear-gradient(to right,rgba(243, 157, 18, 0.1),rgba(241, 30, 15, 0.16));
-            min-height: 50px;
-        }
-
-        scale slider {
-            background: rgb(0, 0, 0);
-            border-radius: 25px;
-            min-width: 80px;
-            min-height: 50px;
-            box-shadow: 0 0 4px rgba(0,0,0,0.4);
-        }
-
-        button {
-            all:unset;
-            background: rgba(0, 0, 0, 0);
-            padding: 10px;
-            padding-right: 30px;
-            padding-left: 30px;
-            border-radius: 50px;
-            margin: 10px;
-            transform: scale(1.0);
-            transition: background 0.2s ease, transform 0.2s ease;
-            font-size: 16px;
-            font-weight: 500;
-        }
-
-        
-        button.x:hover {
-            background: rgba(255, 75, 75, 0.61);
-        }
-
-        button:hover {
-            background: rgba(228, 228, 228, 0.1);
-            transform: scale(1.1);
-            font-weight: 800;
-        }
-
-        #buttonsbox {
-            min-height: 30px;
-            padding: 10px;
-            padding-right: 15px; 
-            padding-left: 15px;
-            border-radius: 50px;
-            background: rgba(33, 33, 33, 1);
-            border: 0.5px solid rgba(255, 255, 255, 0.18);
-        }
-
-        .shadows {
-            color: rgba(0, 0, 0, 0);
-            min-height: 30px;
-            padding: 10px;
-            padding-right: 15px; 
-            padding-left: 15px;
-            border-radius: 50px;
-            background: rgba(0, 0, 0, 0.25);
-            box-shadow: rgba(0, 0, 0, 0.25) 0px 54px 55px, rgba(0, 0, 0, 0.12) 0px -12px 30px, rgba(0, 0, 0, 0.12) 0px 4px 6px, rgba(0, 0, 0, 0.17) 0px 12px 13px, rgba(0, 0, 0, 0.09) 0px -3px 5px;
-        }
-
-        @keyframes gradient {
-            0% {
-                background-position: 0% 50%;
-            }
-            50% {
-                background-position: 100% 50%;
-            }
-            100% {
-                background-position: 0% 50%;
-            }
-        }
-
-
-        .title {
-            font-size: 30px;
-            font-weight: 400;
-            text-shadow: black 0px 0px 30px;
-            color: rgba(255, 255, 255, 0.75);
-        }
-
-    ",
-    );
-
+    css.load_from_data(CSS);
     gtk4::style_context_add_provider_for_display(
         &Display::default().unwrap(),
         &css,
         gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
 
-    // UI container
-    let vbox = GtkBox::new(Orientation::Vertical, 20);
-    vbox.set_valign(gtk4::Align::Center);
-    vbox.set_halign(gtk4::Align::Center);
-    vbox.set_margin_top(50);
-    vbox.set_margin_bottom(50);
-    vbox.set_margin_start(50);
-    vbox.set_margin_end(50);
+    // Background layer: clicking it exits
+    let backdrop = GtkBox::new(Orientation::Vertical, 0);
+    backdrop.set_css_classes(&["backdrop"]);
+    backdrop.set_hexpand(true);
+    backdrop.set_vexpand(true);
+    let click = GestureClick::new();
+    click.set_button(0); // any mouse button
+    click.connect_released(|_, _, _, _| exit(0));
+    backdrop.add_controller(click);
 
-    // Slide label
-    let slide_label = Label::new(Some("Slide to Shutdown"));
-    slide_label.set_css_classes(&["title"]);
-    slide_label.set_halign(gtk4::Align::Start);
-    slide_label.set_margin_start(40);
+    // Title bar
+    let title = Label::new(Some("System power menu"));
+    title.set_css_classes(&["title"]);
+    title.set_hexpand(true);
+    title.set_halign(Align::Start);
 
-    // Slider
-    let scale = Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 1.0);
-    scale.set_draw_value(false);
-    scale.set_hexpand(true);
-    scale.set_width_request(400);
-    scale.set_value(5.0);
+    let x_btn = Button::with_label("✕");
+    x_btn.set_css_classes(&["x"]);
+    x_btn.set_valign(Align::Center);
+    x_btn.set_focusable(false);
+    x_btn.connect_clicked(|_| exit(0));
 
-    let scale_clone = scale.clone();
-    scale.connect_value_changed(move |s| {
-        let _ = std::process::Command::new("pamixer")
-            .args(["--set-volume", "80"])
-            .status();
-        if s.value() >= 100.0 {
-            shutdown_computer();
-        }
-    });
+    let titlebar = GtkBox::new(Orientation::Horizontal, 8);
+    titlebar.set_css_classes(&["titlebar"]);
+    titlebar.append(&title);
+    titlebar.append(&x_btn);
+
+    // Message
+    let message = Label::new(Some("What do you want to do?"));
+    message.set_css_classes(&["message"]);
+    message.set_vexpand(true);
 
     // Buttons
-    let hbox = GtkBox::new(Orientation::Horizontal, 10);
-    hbox.set_halign(gtk4::Align::Center);
-    hbox.set_widget_name("buttonsbox");
+    let row = GtkBox::new(Orientation::Horizontal, 14);
+    row.set_css_classes(&["buttons"]);
+    row.set_halign(Align::Center);
 
-    let restart_btn = Button::with_label("Restart");
+    let actions: [(&str, fn()); 3] = [
+        ("Shutdown", shutdown_computer),
+        ("Restart", restart_computer),
+        ("Logout", logout_session),
+    ];
 
-    let logout_btn = Button::with_label("Logout");
+    let buttons: Vec<Button> = actions
+        .into_iter()
+        .map(|(name, action)| {
+            let button = Button::with_label(name);
+            button.set_css_classes(&["action"]);
+            button.connect_clicked(move |_| action());
 
-    let close_btn = Button::with_label("Close");
-    close_btn.set_css_classes(&["x"]);
+            // Hovering moves the selection, so only one button is ever highlighted
+            let hover = EventControllerMotion::new();
+            let target = button.clone();
+            hover.connect_enter(move |_, _, _| {
+                target.grab_focus();
+            });
+            button.add_controller(hover);
 
-    restart_btn.connect_clicked(|_| {
-        let _ = std::process::Command::new("pamixer")
-            .args(["--set-volume", "80"])
-            .status();
-        restart_computer();
+            row.append(&button);
+            button
+        })
+        .collect();
+
+    let dialog = GtkBox::new(Orientation::Vertical, 0);
+    dialog.set_css_classes(&["dialog"]);
+    dialog.set_halign(Align::Center);
+    dialog.set_valign(Align::Center);
+    dialog.set_size_request(480, 170);
+    dialog.append(&titlebar);
+    dialog.append(&message);
+    dialog.append(&row);
+
+    let overlay = Overlay::new();
+    overlay.set_child(Some(&backdrop));
+    overlay.add_overlay(&dialog);
+    window.set_child(Some(&overlay));
+
+    // Keyboard: Esc exits, arrows select, Enter runs
+    let keys = EventControllerKey::new();
+    keys.set_propagation_phase(PropagationPhase::Capture);
+    let list = buttons.clone();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        let current = list
+            .iter()
+            .position(|b| b.is_focus())
+            .unwrap_or(list.len() - 1);
+        match key {
+            Key::Escape => exit(0),
+            Key::Left | Key::Up => {
+                list[(current + list.len() - 1) % list.len()].grab_focus();
+            }
+            Key::Right | Key::Down => {
+                list[(current + 1) % list.len()].grab_focus();
+            }
+            Key::Return | Key::KP_Enter => list[current].emit_clicked(),
+            _ => return Propagation::Proceed,
+        }
+        Propagation::Stop
     });
+    window.add_controller(keys);
 
-    logout_btn.connect_clicked(|_| {
-        let _ = std::process::Command::new("pamixer")
-            .args(["--set-volume", "80"])
-            .status();
-        logout_session();
-    });
-
-    close_btn.connect_clicked(|_|{
-        exit(0);
-    });
-
-    hbox.append(&scale_clone);
-    hbox.append(&restart_btn);
-    hbox.append(&logout_btn);
-    hbox.append(&close_btn);
-
-    vbox.append(&slide_label);
-    // vbox.append(&scale_clone);
-    vbox.append(&hbox);
-    window.set_child(Some(&vbox));
-
-
-    let shadow = ApplicationWindow::new(app);
-    shadow.init_layer_shell();
-    shadow.set_layer(Layer::Overlay);
-    shadow.auto_exclusive_zone_enable();
-    shadow.fullscreen();
-    shadow.set_decorated(false);
-    shadow.set_namespace(Some("powershadow"));
-
-    for (edge, anchor) in [
-        (Edge::Left, true),
-        (Edge::Right, true),
-        (Edge::Top, true),
-        (Edge::Bottom, true),
-    ] {
-        shadow.set_anchor(edge, anchor);
-    }
-
-    let shodow_box = GtkBox::new(Orientation::Horizontal, 0);
-    shodow_box.append(&Label::new(Some("This is supposed to be invisible")));
-    shodow_box.set_css_classes(&["shadows"]);
-    shodow_box.set_halign(gtk4::Align::Center);
-    shodow_box.set_valign(gtk4::Align::Center);
-    shodow_box.set_size_request(854, 95);
-    shodow_box.set_margin_top(55);
-
-    shadow.set_child(Some(&shodow_box));
-    shadow.show();
-
-    window.show();
-
+    window.present();
+    // Start on Cancel so a stray Enter does nothing destructive
+    buttons[buttons.len() - 1].grab_focus();
 }
 
-// You can replace these with real commands (e.g., using `std::process::Command`)
+fn run_action(program: &str, args: &[&str]) {
+    let _ = Command::new("pamixer")
+        .args(["--set-volume", "80"])
+        .status();
+    match Command::new(program).args(args).spawn() {
+        Ok(_) => exit(0),
+        Err(e) => eprintln!("Failed to run {program}: {e}"),
+    }
+}
+
 fn shutdown_computer() {
-    std::process::Command::new("systemctl")
-        .arg("poweroff")
-        .spawn()
-        .expect("Failed to shutdown");
+    run_action("systemctl", &["poweroff"]);
 }
 
 fn restart_computer() {
-    std::process::Command::new("systemctl")
-        .arg("reboot")
-        .spawn()
-        .expect("Failed to restart");
+    run_action("systemctl", &["reboot"]);
 }
 
 fn logout_session() {
-    std::process::Command::new("niri")
-        .args(["msg", "action", "quit", "-s"])
-        .spawn()
-        .expect("Failed to logout");
+    run_action("cyri", &["msg", "action", "quit", "-s"]);
 }
