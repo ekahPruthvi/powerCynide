@@ -7,6 +7,90 @@ use gtk4::{
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::process::{Command, exit};
+use self_update::cargo_crate_version;
+
+const BIN_PATH: &str = "/usr/bin/terminatee";
+const REPO_OWNER: &str = "ekahPruthvi";
+const REPO_NAME: &str = "powerCynide";
+
+struct UpdateOutcome {
+    updated: bool,
+    version: String,
+}
+
+fn ensure_writable(path: &str) -> Result<(), String> {
+    use std::ffi::CString;
+
+    let c_path = CString::new(path).map_err(|e| e.to_string())?;
+    let path_obj = std::path::Path::new(path);
+
+    if path_obj.exists() {
+        let writable = unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 };
+        if !writable {
+            return Err(format!(
+                "no write permission for '{}'. Try: sudo terminatee --update",
+                path
+            ));
+        }
+    }
+
+    if let Some(parent) = path_obj.parent() {
+        let c_parent =
+            CString::new(parent.to_string_lossy().to_string()).map_err(|e| e.to_string())?;
+        let dir_writable = unsafe { libc::access(c_parent.as_ptr(), libc::W_OK) == 0 };
+        if !dir_writable {
+            return Err(format!(
+                "no write permission for directory '{}'. Try: sudo terminatee --update",
+                parent.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn check_for_updates() -> Result<UpdateOutcome, Box<dyn std::error::Error>> {
+    let status = self_update::backends::github::Update::configure()
+        .repo_owner(REPO_OWNER)
+        .repo_name(REPO_NAME)
+        .bin_name("terminatee")
+        .target("x86_64")
+        .bin_install_path(BIN_PATH)
+        .show_download_progress(true)
+        .no_confirm(true)
+        .current_version(cargo_crate_version!())
+        .build()?
+        .update()?;
+
+    Ok(UpdateOutcome {
+        updated: status.is_updated(),
+        version: status.version().to_string(),
+    })
+}
+
+fn run_update() -> i32 {
+    println!("Checking for updates...");
+
+    if let Err(msg) = ensure_writable(BIN_PATH) {
+        eprintln!("Cannot update terminatee: {}", msg);
+        return 1;
+    }
+
+    match check_for_updates() {
+        Ok(o) if o.updated => {
+            println!("terminatee updated to version {}", o.version);
+            0
+        }
+        Ok(o) => {
+            println!("terminatee is already up to date ({})", o.version);
+            0
+        }
+        Err(e) => {
+            eprintln!("Update failed: {}", e);
+            1
+        }
+    }
+}
 
 const CSS: &str = "
     window { background: transparent; }
@@ -53,6 +137,17 @@ const CSS: &str = "
 ";
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
+    match args.get(1).map(String::as_str) {
+        Some("--version") | Some("-V") => {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            exit(0);
+        }
+        Some("--update") | Some("-U") => exit(run_update()),
+        _ => {}
+    }
+
     let app = Application::builder()
         .application_id("org.scu.powercynide")
         .build();
