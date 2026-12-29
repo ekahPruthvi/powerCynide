@@ -1,17 +1,94 @@
 use gtk4::gdk::{Display, Key};
-use gtk4::glib::Propagation;
+use gtk4::gio;
+use gtk4::glib::variant::ToVariant;
+use gtk4::glib::{self, Propagation, Variant};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, EventControllerKey,
     EventControllerMotion, GestureClick, Label, Orientation, Overlay, PropagationPhase,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::process::{Command, exit};
 use self_update::cargo_crate_version;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::{Command, Stdio, exit};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 const BIN_PATH: &str = "/usr/bin/terminatee";
 const REPO_OWNER: &str = "ekahPruthvi";
 const REPO_NAME: &str = "powerCynide";
+const UPDATE_ACTION: &str = "powercynide-update";
+const FIRST_CHECK_DELAY_SECS: u64 = 15;
+const CHECK_INTERVAL_SECS: u64 = 60 * 60;
+
+struct Program {
+    name: &'static str,
+    repo: &'static str,
+    bin: &'static str,
+    restart: bool,
+}
+
+const PROGRAMS: &[Program] = &[
+    Program {
+        name: "capsule",
+        repo: "capsule_shell",
+        bin: "/usr/bin/capsule",
+        restart: true,
+    },
+    Program {
+        name: "cos-ssd",
+        repo: "cos-ssd",
+        bin: "/usr/bin/cos-ssd",
+        restart: true,
+    },
+    Program {
+        name: "waul",
+        repo: "Waul",
+        bin: "/usr/bin/waul",
+        restart: true,
+    },
+    Program {
+        name: "altdock",
+        repo: "altdock",
+        bin: "/usr/bin/altdock",
+        restart: true,
+    },
+    Program {
+        name: "altDot",
+        repo: "altDotlauncher",
+        bin: "/usr/bin/altDot",
+        restart: true,
+    },
+    Program {
+        name: "calibrate",
+        repo: "calibrate",
+        bin: "/usr/bin/calibrate",
+        restart: false,
+    },
+    Program {
+        name: "octobacillus",
+        repo: "octobacillus",
+        bin: "/usr/bin/octobacillus",
+        restart: false,
+    },
+    Program {
+        name: "terminatee",
+        repo: "powerCynide",
+        bin: "/usr/bin/terminatee",
+        restart: false,
+    },
+];
+
+struct AvailableUpdate {
+    program: &'static Program,
+    current: String,
+    latest: String,
+}
 
 struct UpdateOutcome {
     updated: bool,
@@ -92,6 +169,329 @@ fn run_update() -> i32 {
     }
 }
 
+fn installed_version(bin: &str) -> Option<String> {
+    let out = Command::new(bin).arg("--version").output().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout.lines().next()?.trim();
+    let version = line.split_whitespace().last()?.trim();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version.trim_start_matches('v').to_string())
+    }
+}
+
+fn latest_release_version(repo: &str) -> Option<String> {
+    let releases = self_update::backends::github::ReleaseList::configure()
+        .repo_owner(REPO_OWNER)
+        .repo_name(repo)
+        .build()
+        .ok()?
+        .fetch()
+        .ok()?;
+    releases.latest().map(|r| r.version().to_string())
+}
+
+fn check_all_updates() -> Vec<AvailableUpdate> {
+    let mut updates = Vec::new();
+
+    for program in PROGRAMS {
+        let current = match installed_version(program.bin) {
+            Some(v) => v,
+            None if program.name == "terminatee" => env!("CARGO_PKG_VERSION").to_string(),
+            None => continue,
+        };
+        let Some(latest) = latest_release_version(program.repo) else {
+            continue;
+        };
+        let newer = self_update::version::bump_is_greater(&current, &latest).unwrap_or(false);
+        if newer {
+            updates.push(AvailableUpdate {
+                program,
+                current,
+                latest,
+            });
+        }
+    }
+
+    updates
+}
+
+fn send_update_notification(updates: &[AvailableUpdate]) -> Result<(), String> {
+    let conn = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
+        .map_err(|e| e.to_string())?;
+    let body = updates
+        .iter()
+        .map(|u| format!("{}: {} -> {}", u.program.name, u.current, u.latest))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let actions: Vec<String> = vec![UPDATE_ACTION.to_string(), "Update now".to_string()];
+    let hints: HashMap<String, Variant> = HashMap::new();
+    let params = (
+        "powerCynide",
+        0u32,
+        "software-update",
+        "Updates available",
+        body,
+        actions,
+        hints,
+        -1i32,
+    )
+        .to_variant();
+
+    conn.call_sync(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        Some(&params),
+        None,
+        gio::DBusCallFlags::NONE,
+        -1,
+        None::<&gio::Cancellable>,
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+fn can_write_binary(path: &str) -> bool {
+    use std::ffi::CString;
+
+    let check = |p: &str| {
+        CString::new(p)
+            .map(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 })
+            .unwrap_or(false)
+    };
+
+    let path_obj = Path::new(path);
+    let file_ok = !path_obj.exists() || check(path);
+    let dir_ok = path_obj
+        .parent()
+        .map(|d| check(&d.to_string_lossy()))
+        .unwrap_or(true);
+
+    file_ok && dir_ok
+}
+
+fn update_program(program: &Program) -> Result<(), String> {
+    if program.name == "terminatee" && !Path::new(program.bin).exists() {
+        return if run_update() == 0 {
+            Ok(())
+        } else {
+            Err("self-update failed".to_string())
+        };
+    }
+
+    let output = if can_write_binary(program.bin) {
+        Command::new(program.bin).arg("--update").output()
+    } else {
+        Command::new("pkexec")
+            .arg(program.bin)
+            .arg("--update")
+            .output()
+    }
+    .map_err(|e| e.to_string())?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let msg = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exit status {}", output.status)
+        };
+        Err(msg)
+    }
+}
+
+fn restart_program(name: &str, bin: &str) {
+    let _ = Command::new("pkill").args(["-x", name]).status();
+    thread::sleep(Duration::from_millis(300));
+    match Command::new("setsid")
+        .arg("-f")
+        .arg(bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => eprintln!("[powerCynide] restarted {}", name),
+        Err(e) => eprintln!("[powerCynide] failed to restart {}: {}", name, e),
+    }
+}
+
+fn apply_updates() {
+    let updates = check_all_updates();
+    if updates.is_empty() {
+        return;
+    }
+
+    let mut updated: Vec<&'static str> = Vec::new();
+    for update in &updates {
+        match update_program(update.program) {
+            Ok(()) => {
+                eprintln!("[powerCynide] updated {}", update.program.name);
+                updated.push(update.program.name);
+            }
+            Err(e) => {
+                eprintln!(
+                    "[powerCynide] failed to update {}: {}",
+                    update.program.name, e
+                );
+            }
+        }
+    }
+
+    let waul_updated = updated.contains(&"waul");
+    if waul_updated {
+        restart_program("waul", "/usr/bin/waul");
+        restart_program("capsule", "/usr/bin/capsule");
+    }
+
+    for name in &updated {
+        if waul_updated && (*name == "waul" || *name == "capsule") {
+            continue;
+        }
+        if let Some(program) = PROGRAMS.iter().find(|p| p.name == *name) {
+            if program.restart {
+                restart_program(program.name, program.bin);
+            }
+        }
+    }
+}
+
+fn spawn_action_listener(updating: Arc<AtomicBool>, last_signature: Arc<Mutex<Option<String>>>) {
+    thread::spawn(move || {
+        let ctx = glib::MainContext::new();
+        let main_loop = glib::MainLoop::new(Some(&ctx), false);
+
+        let result = ctx.with_thread_default(|| -> Result<(), String> {
+            let conn = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
+                .map_err(|e| e.to_string())?;
+            let updating_cb = Arc::clone(&updating);
+            let last_signature_cb = Arc::clone(&last_signature);
+
+            conn.signal_subscribe(
+                None,
+                Some("org.freedesktop.Notifications"),
+                Some("ActionInvoked"),
+                Some("/org/freedesktop/Notifications"),
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |_conn, _sender, _path, _iface, _signal, params| {
+                    let Some((_id, key)) = params.get::<(u32, String)>() else {
+                        return;
+                    };
+                    if key != UPDATE_ACTION {
+                        return;
+                    }
+                    if updating_cb.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let updating = Arc::clone(&updating_cb);
+                    let last_signature = Arc::clone(&last_signature_cb);
+                    thread::spawn(move || {
+                        apply_updates();
+                        *last_signature.lock().unwrap() = None;
+                        updating.store(false, Ordering::SeqCst);
+                    });
+                },
+            );
+
+            main_loop.run();
+            Ok(())
+        });
+
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("[powerCynide] action listener failed: {}", e),
+            Err(e) => eprintln!("[powerCynide] action listener context failed: {}", e),
+        }
+    });
+}
+
+fn spawn_signal_listener() {
+    thread::spawn(|| {
+        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+        }
+
+        loop {
+            let mut sig: libc::c_int = 0;
+            if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
+                continue;
+            }
+            if sig != libc::SIGUSR1 {
+                continue;
+            }
+            let exe =
+                std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from(BIN_PATH));
+            match Command::new(exe)
+                .arg("--menu")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(_) => {}
+                Err(e) => eprintln!("[powerCynide] failed to open menu: {}", e),
+            }
+        }
+    });
+}
+
+fn run_daemon() -> ! {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGUSR1);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+
+    let updating = Arc::new(AtomicBool::new(false));
+    let last_signature: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    spawn_signal_listener();
+    spawn_action_listener(updating, Arc::clone(&last_signature));
+    thread::sleep(Duration::from_secs(FIRST_CHECK_DELAY_SECS));
+
+    loop {
+        let updates = check_all_updates();
+        if updates.is_empty() {
+            *last_signature.lock().unwrap() = None;
+        } else {
+            let signature = updates
+                .iter()
+                .map(|u| format!("{}:{}:{}", u.program.name, u.current, u.latest))
+                .collect::<Vec<_>>()
+                .join(",");
+            let should_notify = {
+                let mut last = last_signature.lock().unwrap();
+                if last.as_deref() == Some(signature.as_str()) {
+                    false
+                } else {
+                    *last = Some(signature);
+                    true
+                }
+            };
+            if should_notify {
+                if let Err(e) = send_update_notification(&updates) {
+                    eprintln!("[powerCynide] failed to send notification: {}", e);
+                    *last_signature.lock().unwrap() = None;
+                }
+            }
+        }
+        thread::sleep(Duration::from_secs(CHECK_INTERVAL_SECS));
+    }
+}
+
 const CSS: &str = "
     window { background: transparent; }
     .backdrop { background-color: rgba(0, 0, 0, 0.35); }
@@ -145,18 +545,48 @@ fn main() {
             exit(0);
         }
         Some("--update") | Some("-U") => exit(run_update()),
-        _ => {}
+        Some("--menu") | Some("-M") => run_menu(),
+        Some("--help") | Some("-H") => {
+            println!("usage: terminatee [option]");
+            println!("  -V, --version        print version");
+            println!("  -U, --update         self-update");
+            println!("  -M, --menu           open the power menu");
+            println!("  (no option)          run update checker in the background");
+            exit(0);
+        }
+        Some(other) => {
+            eprintln!("terminatee: unknown option '{}'", other);
+            exit(2);
+        }
+        None => run_daemon(),
+    }
+}
+
+fn run_menu() {
+    // pkill -USR1 terminatee must not kill the open menu window
+    unsafe {
+        libc::signal(libc::SIGUSR1, libc::SIG_IGN);
     }
 
     let app = Application::builder()
         .application_id("org.scu.powercynide")
         .build();
+    let window: Rc<RefCell<Option<ApplicationWindow>>> = Rc::new(RefCell::new(None));
+    let window_ref = Rc::clone(&window);
 
-    app.connect_activate(build_ui);
-    app.run();
+    app.connect_activate(move |app| {
+        if let Some(existing) = window_ref.borrow().as_ref() {
+            existing.present();
+            return;
+        }
+        let created = build_ui(app);
+        *window_ref.borrow_mut() = Some(created);
+    });
+    // Do not let GApplication parse our own options like --menu
+    let _ = app.run_with_args(&["terminatee"]);
 }
 
-fn build_ui(app: &Application) {
+fn build_ui(app: &Application) -> ApplicationWindow {
     // One fullscreen layer surface: dimmed backdrop + dialog on top
     let window = ApplicationWindow::new(app);
     window.init_layer_shell();
@@ -282,6 +712,7 @@ fn build_ui(app: &Application) {
     window.present();
     // Start on Cancel so a stray Enter does nothing destructive
     buttons[buttons.len() - 1].grab_focus();
+    window
 }
 
 fn run_action(program: &str, args: &[&str]) {
